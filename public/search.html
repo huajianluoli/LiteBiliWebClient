@@ -1059,6 +1059,10 @@
     <h3 class="anime-title">番剧</h3>
     <div class="anime-scroll" id="animeScroll"></div>
   </div>
+  <div class="anime-row" id="movieRow" style="display:none">
+    <h3 class="anime-title">电影</h3>
+    <div class="anime-scroll" id="movieScroll"></div>
+  </div>
   <div class="filter-bar" id="filterBar">
     <div class="filter-group type-group" id="typeGroup">
       <button class="sort-tab type-tab active" data-type="video">视频</button>
@@ -1629,6 +1633,51 @@ animeScroll.addEventListener('click', async (e) => {
   window.location.href = `/player?ep=${card.dataset.ep}`;
 });
 
+// ============ 电影横栏 ============
+const movieRow = document.getElementById('movieRow');
+const movieScroll = document.getElementById('movieScroll');
+
+async function loadMovies(keyword) {
+  movieRow.style.display = 'none';
+  movieScroll.innerHTML = '';
+  try {
+    const res = await fetch(`/api/search/movies?keyword=${encodeURIComponent(keyword)}`);
+    const data = await res.json();
+    if (!data.list || !data.list.length) return;
+    movieScroll.innerHTML = data.list.map(a => `
+      <div class="anime-card" data-ep="${a.epId || ''}" data-season="${a.seasonId || ''}" data-url="${escapeAttr(a.url || '')}" style="cursor:pointer">
+        <div class="anime-cover">
+          <img src="${a.cover}" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.opacity=0" />
+          ${a.score ? `<span class="score">${a.score}</span>` : ''}
+        </div>
+        <p class="anime-name" title="${a.title.replace(/"/g,'&quot;')}">${a.title}</p>
+        <div class="anime-sub">${a.indexShow || a.styles || ''}</div>
+      </div>
+    `).join('');
+    movieRow.style.display = 'block';
+  } catch (e) {}
+}
+
+movieScroll.addEventListener('click', async (e) => {
+  const card = e.target.closest('.anime-card');
+  if (!card) return;
+  if (card.dataset.ep) {
+    window.location.href = `/player?ep=${card.dataset.ep}`;
+    return;
+  }
+  if (card.dataset.season) {
+    try {
+      const res = await fetch(`/api/season2ep?season_id=${encodeURIComponent(card.dataset.season)}`);
+      const data = await res.json();
+      if (res.ok && data.epId) {
+        window.location.href = `/player?ep=${data.epId}`;
+        return;
+      }
+    } catch (e2) {}
+  }
+  if (card.dataset.url) window.open(card.dataset.url, '_blank', 'noopener');
+});
+
 async function searchArticles(keyword, page = 1) {
   try {
     const params = new URLSearchParams({ keyword, page: String(page) });
@@ -1658,10 +1707,12 @@ async function doSearch(keyword, page = 1) {
   loadUpUsers(keyword);
   if (currentType === 'article') {
     animeRow.style.display = 'none';
+    movieRow.style.display = 'none';
     await searchArticles(keyword, page);
     return;
   }
   loadAnime(keyword);
+  loadMovies(keyword);
   try {
     const params = new URLSearchParams({ keyword, page: String(page), order: currentOrder });
     const res = await fetch(`/api/search?${params.toString()}`);

@@ -1792,6 +1792,43 @@
             try { return localStorage.getItem('bili_pgc_proxy') === 'direct' ? 'direct' : 'proxy'; } catch (e) { return 'proxy'; }
         }
 
+        // —— 用户清晰度偏好 / 播放请求模式（全部存 localStorage）——
+        const QUALITY_PREF_KEY = 'bili_quality_pref';
+        const PLAY_PLATFORM_KEY = 'bili_play_platform';
+        const KNOWN_QN = new Set([16, 32, 64, 74, 80, 112, 116, 120, 125, 126, 127]);
+        function _qualityPref() {
+            try {
+                const n = parseInt(localStorage.getItem(QUALITY_PREF_KEY), 10);
+                return KNOWN_QN.has(n) ? n : 0;
+            } catch (e) { return 0; }
+        }
+        function _saveQualityPref(qn) {
+            try {
+                const n = Number(qn);
+                if (KNOWN_QN.has(n)) localStorage.setItem(QUALITY_PREF_KEY, String(n));
+            } catch (e) {}
+        }
+        let isVip = false;
+        function _playPlatform() {
+            try {
+                const saved = localStorage.getItem(PLAY_PLATFORM_KEY);
+                if (saved === 'html5' || saved === 'pc') return saved;
+            } catch (e) {}
+            // 未手动选择过时：大会员默认 PC，普通用户默认 HTML5
+            return isVip ? 'pc' : 'html5';
+        }
+        function _savePlayPlatform(v) {
+            try { localStorage.setItem(PLAY_PLATFORM_KEY, v === 'html5' ? 'html5' : 'pc'); } catch (e) {}
+        }
+
+        // B站 CDN 域名判断：音频 URL 常走 *.bilivideo.cn，视频常走 *.bilivideo.com
+        function isBiliCdnUrl(u) {
+            try {
+                const h = new URL(u, location.href).hostname;
+                return /(^|\.)(bilivideo\.com|bilivideo\.cn|hdslb\.com|szbdyd\.com|mountaintoys\.cn)$/i.test(h);
+            } catch (e) { return false; }
+        }
+
         // —— 番剧入口：设置页"番剧播放"（bili_pgc_entry），默认 ep（分集 + SSR 1080P）——
         function _pgcEntry() {
             try { return localStorage.getItem('bili_pgc_entry') === 'bv' ? 'bv' : 'ep'; } catch (e) { return 'ep'; }
@@ -1854,6 +1891,7 @@
                 const d = await r.json();
                 if (d.loggedIn && d.user) {
                     isLoggedIn = true;
+                    isVip = Number(d.user.vipStatus) > 0;
                     myMid = Number(d.user.mid) || 0;
                     const loginEntry = document.getElementById('loginEntry');
                     if (!loginEntry) return;
@@ -3263,6 +3301,9 @@
         let currentPlayInfo = null;   // 记住当前播放信息，供降级时使用
         let currentDanmakuList = null;
         let dashFallbackTriggered = false;
+        let lastGoodQuality = 0;        // 最近一次真正开始播放的清晰度
+        let qualityBeforeSwitch = 0;    // 用户切清晰度前的那一档，HDR 失败时回到它
+        let qualityFallbackDepth = 0;   // 防止清晰度回退无限递归
 
         // —— 弹幕设置持久化（localStorage）：开关 / 透明度 / 速度 / 字号 / 显示区域 / 类型屏蔽等 ——
         const DM_STORE_KEY = 'bili_danmaku_settings';
@@ -3341,8 +3382,31 @@
 
         // DASH 音频加载失败时：销毁当前播放器，用 720P 兜底从原进度继续
         function fallbackToDurl(reason) {
-            if (dashFallbackTriggered) return;
-            if (!currentPlayInfo || !currentPlayInfo.fallbackUrl) {
+            if (dashFallbackTriggered || !currentPlayInfo) return;
+
+            // 设备不支持 HDR/杜比时，别直接掉到 480P durl（还可能只有第一段 6 分钟）；
+            // 先回到用户切 HDR 前的那一档，保留原清晰度菜单和完整时长。
+            const currentQn = Number(currentPlayInfo.quality) || 0;
+            const unsupportedHigh = [125, 126, 127].includes(currentQn);
+            if (unsupportedHigh && qualityFallbackDepth < 2) {
+                const accept = (currentPlayInfo.accept_quality || []).map(Number).filter(q => q > 0);
+                const normal = accept.filter(q => ![125, 126, 127].includes(q));
+                let retryQn = qualityBeforeSwitch || lastGoodQuality;
+                if (!retryQn || [125, 126, 127].includes(retryQn)) {
+                    retryQn = normal.length ? Math.max(...normal) : 0;
+                }
+                if (retryQn && retryQn !== currentQn) {
+                    qualityFallbackDepth++;
+                    dashFallbackTriggered = true;
+                    // 当前设备放不了 HDR/杜比，顺手把偏好降下来，避免每个视频都先失败一次
+                    _saveQualityPref(retryQn);
+                    console.warn(`清晰度 ${currentQn} 播放失败，回退到 ${retryQn}:`, reason);
+                    switchQuality(retryQn, false).catch(() => {});
+                    return;
+                }
+            }
+
+            if (!currentPlayInfo.fallbackUrl) {
                 console.warn('DASH 失败且无兜底地址，无法降级:', reason);
                 return;
             }
@@ -3357,11 +3421,18 @@
 
             // 用 durl 重新初始化；代理条件与主路径一致（番剧或设置=durl 时走后端代理）
             let fallbackUrl = currentPlayInfo.fallbackUrl;
-            if ((currentPlayInfo.isPgc || _streamMode() === 'durl') && fallbackUrl && fallbackUrl.includes('bilivideo.com')) {
+            // 720P durl 兜底统一代理：durl 同样校验 Referer，直连容易 403
+            if (fallbackUrl && isBiliCdnUrl(fallbackUrl)) {
                 fallbackUrl = '/api/video/proxy?src=' + encodeURIComponent(fallbackUrl);
             }
             initPlayer(
-                { url: fallbackUrl, quality: 64, accept_quality: [], accept_description: [] },
+                {
+                    url: fallbackUrl,
+                    quality: 64,
+                    accept_quality: currentPlayInfo.accept_quality || [],
+                    accept_description: currentPlayInfo.accept_description || [],
+                    isPgc: currentPlayInfo.isPgc,
+                },
                 currentDanmakuList || []
             );
 
@@ -3403,15 +3474,24 @@
             dashFallbackTriggered = false;
 
             const isDash = !!(playInfo.dash && playInfo.dash.video);
+            const platformNow = _playPlatform();
+            const qualityNow = Number(playInfo.quality) || 0;
+            // 只为“PC + 1080P / 1080P+ / 1080P60”代理；HTML5、4K、720P 以下都直连，省服务器带宽
+            const proxyDashQuality = platformNow === 'pc' && [80, 112, 116].includes(qualityNow);
+            // 番剧给用户留了“直连”选项；普通视频只要命中上面的 1080P 档就代理
+            const needDashProxy = proxyDashQuality && (!playInfo.isPgc || _pgcProxyMode() === 'proxy');
             // 非 DASH 时兼容两种来源：显式 url（降级时）或 fallbackUrl（纯 durl 视频）
             let videoUrl = isDash ? playInfo.dash.video : (playInfo.url || playInfo.fallbackUrl);
-            // 代理条件（不占服务器带宽优先）：
-            // 1) 番剧 PGC：按设置决定——默认后端代理（防盗链/受限网络稳），可改 CDN 直连；
-            // 2) 用户设置"视频流格式 = durl"时强制走后端代理（兼容受限网络/防盗链）。
-            // 普通视频的 durl 直链只校验 UA，浏览器直连即可，不再默认代理。
-            const proxyDurl = ((playInfo.isPgc && _pgcProxyMode() === 'proxy') || _streamMode() === 'durl') &&
-                videoUrl && videoUrl.includes('bilivideo.com');
+            // durl 模式一律代理（720P durl 也要 Referer）；HTML5 只对 DASH 不代理
+            const proxyDurl = (
+                (platformNow === 'pc' && playInfo.isPgc && _pgcProxyMode() === 'proxy') ||
+                _streamMode() === 'durl'
+            ) && videoUrl && isBiliCdnUrl(videoUrl);
             if (proxyDurl) {
+                videoUrl = '/api/video/proxy?src=' + encodeURIComponent(videoUrl);
+            }
+            // 仅 PC 1080P 三档需要补 Referer；4K 走 CDN 直连
+            if (isDash && needDashProxy && videoUrl && /^https?:/i.test(videoUrl) && isBiliCdnUrl(videoUrl)) {
                 videoUrl = '/api/video/proxy?src=' + encodeURIComponent(videoUrl);
             }
 
@@ -3502,12 +3582,33 @@
                 });
             }
 
+            // 请求模式：PC 支持 1080P60/4K，HTML5 兼容性更好但拿不到 60帧/4K。
+            // 选择存 localStorage，切换后按用户清晰度偏好重新拉流。
+            if (art.setting) {
+                const platformNow = _playPlatform();
+                art.setting.add({
+                    html: '请求模式',
+                    tooltip: platformNow === 'pc' ? 'PC（60帧/4K）' : 'HTML5（兼容）',
+                    icon: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="3" y="4" width="18" height="13" rx="2" stroke="currentColor" stroke-width="1.6"/><path d="M8 21h8M12 17v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
+                    selector: [
+                        { html: 'PC（60帧/4K）', value: 'pc', default: platformNow === 'pc' },
+                        { html: 'HTML5（兼容）', value: 'html5', default: platformNow === 'html5' },
+                    ],
+                    onSelect: function (item) {
+                        _savePlayPlatform(item.value);
+                        const target = _qualityPref() || (currentPlayInfo && currentPlayInfo.quality) || 80;
+                        switchQuality(target, false);
+                        return item.html;
+                    },
+                });
+            }
+
             // DASH：创建隐藏的 Audio 同步音频流
             if (isDash && playInfo.dash.audio) {
                 let dashAudioSrc = playInfo.dash.audio;
-                // 番剧 dash 音频流按设置走后端代理（与视频流一致）；durl 模式强制代理
-                if (((playInfo.isPgc && _pgcProxyMode() === 'proxy') || _streamMode() === 'durl') && dashAudioSrc && dashAudioSrc.includes('bilivideo.com')) {
-                    dashAudioSrc = '/api/video/proxy?src=' + encodeURIComponent(dashAudioSrc);
+                // DASH 音频同样走服务端代理补 Referer，否则浏览器直连 B站 CDN 会 403
+                if (needDashProxy && dashAudioSrc && isBiliCdnUrl(dashAudioSrc)) {
+                    dashAudioSrc = '/api/audio/proxy?src=' + encodeURIComponent(dashAudioSrc);
                 }
                 dashAudio = new Audio(dashAudioSrc);
                 dashAudio.preload = 'auto';
@@ -3578,6 +3679,10 @@
             stopHeartbeatTimer();
             art.on('video:loadedmetadata', () => sendHistoryHeartbeat(art.currentTime));
             art.on('video:play', () => {
+                if (qualityNow) {
+                    lastGoodQuality = qualityNow;
+                    qualityFallbackDepth = 0;
+                }
                 stopHeartbeatTimer();
                 heartbeatTimer = setInterval(() => sendHistoryHeartbeat(art.currentTime), HEARTBEAT_INTERVAL_MS);
             });
@@ -3592,20 +3697,24 @@
         }
 
         // 切换清晰度：带 qn 重新请求 /api/play，重建播放器后尽量还原到原来的播放进度/播放状态
-        async function switchQuality(qn) {
+        async function switchQuality(qn, persist = true) {
             if (!currentAid && !currentBvid) return;
             const resumeAt = art && art.video ? art.currentTime : 0;
             const wasPlaying = art && art.video ? !art.video.paused : false;
+            if (persist) {
+                qualityBeforeSwitch = Number(currentPlayInfo?.quality) || lastGoodQuality || 0;
+            }
             try {
                 const paramKey = currentBvid ? 'bv' : 'av';
                 const paramVal = currentBvid || currentAid;
                 const isBangumi = !!(window._episodes && window._episodes.length);
                 // 番剧统一走网页接口：带 ep_id 时后端走 SSR 提取拿 1080P（App 扫码登录入口已移除）
                 const epQ = (isBangumi && window._curEpId) ? `&ep=${encodeURIComponent(window._curEpId)}` : '';
-                const url = `/api/play?${paramKey}=${encodeURIComponent(paramVal)}&p=${currentPage || 1}&qn=${encodeURIComponent(qn)}&stream=${_streamMode()}${epQ}`;
+                const url = `/api/play?${paramKey}=${encodeURIComponent(paramVal)}&p=${currentPage || 1}&qn=${encodeURIComponent(qn)}&stream=${_streamMode()}&platform=${_playPlatform()}${epQ}`;
                 const res = await fetch(url);
                 const data = await res.json();
                 if (!res.ok || data.code !== 0) throw new Error(data.message || '切换清晰度失败');
+                if (persist) _saveQualityPref(qn);
 
                 initPlayer(data, currentDanmakuList || []);
 
@@ -4323,6 +4432,9 @@
             // 不能依赖 beforeunload；不补报会丢进度，不停定时器会用新 aid/cid 误报（参考 pilipawa）
             if (art && !art.paused) sendHistoryHeartbeat(art.currentTime, true);
             stopHeartbeatTimer();
+            qualityFallbackDepth = 0;
+            qualityBeforeSwitch = 0;
+            lastGoodQuality = 0;
 
             if (!input) {
                 alert('请输入有效的视频号！');
@@ -4336,7 +4448,9 @@
             const isBangumi = !!(window._episodes && window._episodes.length);
             // 番剧统一走网页接口：带 ep_id 时后端走 SSR 提取拿 1080P（App 扫码登录入口已移除）
             const epQ = (isBangumi && window._curEpId) ? `&ep=${encodeURIComponent(window._curEpId)}` : '';
-            const apiUrl = `/api/play?${paramType}=${cleanId}&p=${p}&stream=${_streamMode()}${epQ}`;
+            const prefQn = _qualityPref();
+            const qnQ = prefQn ? `&qn=${prefQn}` : '';
+            const apiUrl = `/api/play?${paramType}=${cleanId}&p=${p}&stream=${_streamMode()}${qnQ}&platform=${_playPlatform()}${epQ}`;
             const infoUrl = `/api/info?${paramType}=${cleanId}`;
 
             fetch(infoUrl)
@@ -4465,6 +4579,8 @@
             const p = params.get('p');
             const t = parseInt(params.get('t'), 10);
             if (t > 0) pendingSeekSeconds = t;
+            // 先等 /api/me 返回，才知道大会员默认用 PC 还是 HTML5
+            await authReady;
 
             if (ep && _pgcEntry() === 'ep') {
                 // 番剧：先解析 ep_id 拿 bvid 和分集列表

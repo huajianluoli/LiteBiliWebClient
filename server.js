@@ -994,6 +994,79 @@ app.get("/api/search/anime", async (req, res) => {
   }
 });
 
+// 电影/影视搜索：search_type=media_ft。结果里 eps 可能为 null，
+// 但 url 通常是 bangumi/play/epXXXX，优先从 eps[0].id 或 url 里取 ep_id。
+app.get("/api/search/movies", async (req, res) => {
+  const keyword = String(req.query.keyword || "").trim();
+  if (!keyword) return res.status(400).json({ error: "缺少 keyword" });
+  try {
+    const session = getSession(req);
+    const cookie = await ensureCookie();
+    const signed = await signWbi({
+      keyword,
+      search_type: "media_ft",
+      page: "1",
+    }, session);
+    const qs = new URLSearchParams(signed).toString();
+    const r = await biliFetch(`https://api.bilibili.com/x/web-interface/search/type?${qs}`, {
+      headers: { Cookie: cookie },
+    }, session);
+    const data = await r.json();
+    if (data.code !== 0) return res.json({ list: [] });
+
+    const list = (data.data?.result || []).slice(0, 10).map((a) => {
+      const eps = Array.isArray(a.eps) ? a.eps : [];
+      const firstEp = eps[0] || {};
+      let epId = firstEp.id || null;
+      if (!epId) {
+        const m = String(a.url || a.goto_url || "").match(/\/ep(\d+)/);
+        if (m) epId = Number(m[1]);
+      }
+      return {
+        title: sanitizeTitle(a.title || ""),
+        cover: (a.cover || "").startsWith("//") ? `https:${a.cover}` : (a.cover || ""),
+        mediaId: a.media_id ?? null,
+        seasonId: a.season_id ?? a.pgc_season_id ?? null,
+        indexShow: a.index_show || "",
+        styles: Array.isArray(a.styles) ? a.styles.join(" / ") : (a.styles || ""),
+        areas: a.areas || "",
+        score: a.media_score?.score || "",
+        epId,
+        url: a.goto_url || a.url || "",
+      };
+    });
+    res.json({ list });
+  } catch (e) {
+    console.error("电影搜索失败:", e.message);
+    res.json({ list: [] });
+  }
+});
+
+// 电影只给 season_id 时，取第一集 ep_id 再进播放器
+app.get("/api/season2ep", async (req, res) => {
+  const seasonId = parseInt(req.query.season_id, 10) || 0;
+  if (!seasonId) return res.status(400).json({ error: "缺少 season_id" });
+  try {
+    const session = getSession(req);
+    const cookie = await ensureCookie();
+    const r = await biliFetch(`https://api.bilibili.com/pgc/view/web/season?season_id=${seasonId}`, {
+      headers: { Cookie: cookie },
+    }, session);
+    const j = await r.json();
+    const eps = j.result?.episodes || [];
+    const first = eps.find((e) => e.id) || null;
+    if (!first) return res.status(404).json({ error: "没有找到可播放的分集" });
+    res.json({
+      epId: first.id,
+      bvid: first.bvid || "",
+      title: j.result?.title || "",
+      episodes: eps.map((e) => ({ epId: e.id, bvid: e.bvid || "", title: e.title || "", longTitle: e.long_title || "" })),
+    });
+  } catch (e) {
+    res.status(502).json({ error: e.message || "获取电影分集失败" });
+  }
+});
+
 // 图文（专栏）搜索：search_type=article，需 WBI 签名；返回卡片需要的字段
 app.get("/api/search/articles", async (req, res) => {
   const keyword = String(req.query.keyword || "").trim();
@@ -1323,7 +1396,8 @@ async function fetchPgcPlayurlSSR(epId, session) {
   return vi;
 }
 
-async function fetchPlayUrl({ aid, bvid, cid, qn, epId }, session = null, streamMode = "dash") {
+async function fetchPlayUrl({ aid, bvid, cid, qn, epId }, session = null, streamMode = "dash", platform = "pc") {
+  const playPlatform = platform === "html5" ? "html5" : "pc";
   const buildBase = (pgc) => {
     const u = new URL(pgc
       ? "https://api.bilibili.com/pgc/player/web/playurl"
@@ -1336,7 +1410,9 @@ async function fetchPlayUrl({ aid, bvid, cid, qn, epId }, session = null, stream
     u.searchParams.set("otype", "json");
     u.searchParams.set("fnver", "0");
     u.searchParams.set("fourk", "1");
-    u.searchParams.set("platform", "html5");
+    // platform=html5 更保守，某些 WebView/老设备兼容性更好，但不返回 60帧/4K；
+    // platform=pc 才把 116(1080P60)、120(4K) 等放进 dash.video。
+    u.searchParams.set("platform", playPlatform);
     u.searchParams.set("high_quality", "1");
     return u;
   };
@@ -1357,8 +1433,16 @@ async function fetchPlayUrl({ aid, bvid, cid, qn, epId }, session = null, stream
       dashData = (dashRes && dashRes.code === 0) ? (dashRes.result || dashRes.data) : null;
 
       if (dashData?.dash?.video?.length) {
-        const wanted = qn ? dashData.dash.video.find((v) => Number(v.id) === Number(qn)) : null;
-        const video = wanted || dashData.dash.video[0];
+        const wantedQn = Number(qn) || 80;
+        const codecRank = (v) => (Number(v.codecid) === 7 ? 0 : Number(v.codecid) === 12 ? 1 : 2);
+        const all = dashData.dash.video.filter((v) => Number(v.id) > 0);
+        const lower = all.filter((v) => Number(v.id) <= wantedQn);
+        // 优先选不超过用户偏好的最高档；用户选 4K 但视频只有 1080P60 -> 降级 116；
+        // 用户选 1080P60 -> 永远优先 116，不会被 4K 顶掉。
+        const pool = lower.length
+          ? lower.sort((a, b) => Number(b.id) - Number(a.id) || codecRank(a) - codecRank(b))
+          : all.sort((a, b) => Number(a.id) - Number(b.id) || codecRank(a) - codecRank(b));
+        const video = pool[0] || all[0];
         const audio = dashData.dash.audio?.[0];
         dash = {
           video: video.baseUrl || video.base_url,
@@ -1415,7 +1499,7 @@ async function fetchPlayUrl({ aid, bvid, cid, qn, epId }, session = null, stream
             du.searchParams.set("qn", "16");
             du.searchParams.set("fnval", "0");
             du.searchParams.set("otype", "json");
-            du.searchParams.set("platform", "html5");
+            du.searchParams.set("platform", playPlatform);
             du.searchParams.set("high_quality", "1");
             const dj = await biliFetch(du.toString(), {
               headers: { Referer: "https://www.bilibili.com/bangumi/play/" },
@@ -1461,6 +1545,7 @@ app.get("/api/play", async (req, res) => {
   const page = parseInt(req.query.p, 10) || 1;
   const qn = parseInt(req.query.qn, 10) || 0;
   const stream = String(req.query.stream || "").trim() === "durl" ? "durl" : "dash";
+  const platform = String(req.query.platform || "").trim() === "html5" ? "html5" : "pc";
   const epId = parseInt(req.query.ep, 10) || 0; // 番剧分集 ep_id（前端番剧时传，用于 SSR 1080P 提取）
   if (!bvid && !aid) return res.status(400).json({ code: 1, message: "缺少 bv 或 av 参数" });
 
@@ -1474,7 +1559,7 @@ app.get("/api/play", async (req, res) => {
       const epm = String(resolved.redirectUrl).match(/ep(\d+)/);
       if (epm) useEp = epm[1];
     }
-    const play = await fetchPlayUrl({ ...resolved, qn, epId: useEp }, session, stream);
+    const play = await fetchPlayUrl({ ...resolved, qn, epId: useEp }, session, stream, platform);
     const { redirectUrl: _ru, ...rest } = resolved;
     res.json({ code: 0, ...rest, page, ...play });
   } catch (e) {
@@ -2162,7 +2247,7 @@ app.get("/api/audio", async (req, res) => {
 
 // 音频直链走服务端代理：B 站直链有 Referer 防盗链限制，浏览器直接播放会被拒绝。
 // 白名单只放行 B 站 CDN 域名，防止被当作任意地址的转发代理（SSRF）。
-const AUDIO_PROXY_ALLOWED_HOST_RE = /^([a-z0-9-]+\.)*(bilivideo\.com|hdslb\.com)$/i;
+const AUDIO_PROXY_ALLOWED_HOST_RE = /^([a-z0-9-]+\.)*(bilivideo\.com|bilivideo\.cn|hdslb\.com|szbdyd\.com|mountaintoys\.cn)$/i;
 
 app.get("/api/audio/proxy", async (req, res) => {
   const src = String(req.query.src || "");
