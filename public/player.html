@@ -3304,6 +3304,7 @@
         let lastGoodQuality = 0;        // 最近一次真正开始播放的清晰度
         let qualityBeforeSwitch = 0;    // 用户切清晰度前的那一档，HDR 失败时回到它
         let qualityFallbackDepth = 0;   // 防止清晰度回退无限递归
+        let dashProxyRetried = false;   // 直连 CDN 失败后是否已切代理重试过（只试一次）
 
         // —— 弹幕设置持久化（localStorage）：开关 / 透明度 / 速度 / 字号 / 显示区域 / 类型屏蔽等 ——
         const DM_STORE_KEY = 'bili_danmaku_settings';
@@ -3483,10 +3484,9 @@
             // 非 DASH 时兼容两种来源：显式 url（降级时）或 fallbackUrl（纯 durl 视频）
             let videoUrl = isDash ? playInfo.dash.video : (playInfo.url || playInfo.fallbackUrl);
             // durl 模式一律代理（720P durl 也要 Referer）；HTML5 只对 DASH 不代理
-            const proxyDurl = (
-                (platformNow === 'pc' && playInfo.isPgc && _pgcProxyMode() === 'proxy') ||
-                _streamMode() === 'durl'
-            ) && videoUrl && isBiliCdnUrl(videoUrl);
+            // durl（含 html5 平台拿到的混流 mp4）一律走代理：2026-11 之后这些直链同样校验 Referer，
+            // 浏览器直连会 403/567，表现为 artplayer 直接"加载失败"。
+            const proxyDurl = !!videoUrl && isBiliCdnUrl(videoUrl);
             if (proxyDurl) {
                 videoUrl = '/api/video/proxy?src=' + encodeURIComponent(videoUrl);
             }
@@ -3494,6 +3494,8 @@
             if (isDash && needDashProxy && videoUrl && /^https?:/i.test(videoUrl) && isBiliCdnUrl(videoUrl)) {
                 videoUrl = '/api/video/proxy?src=' + encodeURIComponent(videoUrl);
             }
+            // 本次视频是否直连 CDN（出错时先换代理重试一次，再考虑降级）
+            const dashDirect = isDash && !/^\/api\/video\/proxy/.test(videoUrl);
 
             const dmOpt = Object.assign({}, DM_DEFAULTS, loadDanmakuSettings());
 
@@ -3558,8 +3560,27 @@
 
             art.on('error', (err) => {
                 console.warn('播放器加载出错:', err);
+                if (!isDash) return;
+                // 直连 CDN 报错（403/567/防盗链）时，先换成服务端代理重试一次，再考虑降级。
+                // 4K / HTML5 / 720P DASH 本来就是直连，2026-11 之后这些档位最容易吃 403。
+                if (dashDirect && !dashProxyRetried && currentPlayInfo?.dash?.video && isBiliCdnUrl(currentPlayInfo.dash.video)) {
+                    dashProxyRetried = true;
+                    const resumeAt = art && art.video ? art.currentTime : 0;
+                    const wasPlaying = art && art.video ? !art.video.paused : false;
+                    console.warn('直连 CDN 失败，改用服务端代理重试');
+                    if (resumeAt > 1) pendingSeekSeconds = resumeAt;
+                    const proxied = Object.assign({}, currentPlayInfo, {
+                        dash: Object.assign({}, currentPlayInfo.dash, {
+                            video: '/api/video/proxy?src=' + encodeURIComponent(currentPlayInfo.dash.video),
+                        }),
+                    });
+                    initPlayer(proxied, currentDanmakuList || []).then(() => {
+                        if (wasPlaying && art && art.video) art.play().catch(() => {});
+                    }).catch(() => fallbackToDurl('video error'));
+                    return;
+                }
                 // 视频流本身失败 → 触发降级
-                if (isDash) fallbackToDurl('video error');
+                fallbackToDurl('video error');
             });
 
             // 清晰度选择器：数据来自 accept_quality / accept_description，一一对应
@@ -3606,8 +3627,9 @@
             // DASH：创建隐藏的 Audio 同步音频流
             if (isDash && playInfo.dash.audio) {
                 let dashAudioSrc = playInfo.dash.audio;
-                // DASH 音频同样走服务端代理补 Referer，否则浏览器直连 B站 CDN 会 403
-                if (needDashProxy && dashAudioSrc && isBiliCdnUrl(dashAudioSrc)) {
+                // 音频一律走服务端代理补 Referer：2026-11 起浏览器直连 B站 CDN 音频基本必 403，
+                // 表现就是"画面在放但没声音"，而且会顺带把整条链路降级掉。
+                if (dashAudioSrc && isBiliCdnUrl(dashAudioSrc)) {
                     dashAudioSrc = '/api/audio/proxy?src=' + encodeURIComponent(dashAudioSrc);
                 }
                 dashAudio = new Audio(dashAudioSrc);
@@ -3699,6 +3721,7 @@
         // 切换清晰度：带 qn 重新请求 /api/play，重建播放器后尽量还原到原来的播放进度/播放状态
         async function switchQuality(qn, persist = true) {
             if (!currentAid && !currentBvid) return;
+            dashProxyRetried = false; // 新的一路流，允许重新做"直连失败→代理"重试
             const resumeAt = art && art.video ? art.currentTime : 0;
             const wasPlaying = art && art.video ? !art.video.paused : false;
             if (persist) {
@@ -4435,6 +4458,7 @@
             qualityFallbackDepth = 0;
             qualityBeforeSwitch = 0;
             lastGoodQuality = 0;
+            dashProxyRetried = false;
 
             if (!input) {
                 alert('请输入有效的视频号！');

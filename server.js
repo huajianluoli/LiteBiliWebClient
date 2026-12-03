@@ -22,6 +22,22 @@ const COMMON_HEADERS = {
   Referer: "https://www.bilibili.com/",
 };
 
+// 2026-11 起 playurl 也开始校验 dm_img 系列设备指纹参数，缺了会直接 -412（拦截页）。
+// 这里用网页端下发的固定样本值，配合 buvid3 / bili_ticket 一起降低风控概率。
+// 注意：这些是 query 参数，不是请求头。
+const PLAYURL_DM_PARAMS = {
+  dm_img_list: "[]",
+  dm_img_str: "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ",
+  dm_cover_img_str: "QU5HTEUgKEludGVsLCBJbnRlbChSKSBVSEQgR3JhcGhpY3MgNjMwIERpcmVjdDNEMTEgdnNfNV8wIHBzXzVfMCwgRDNEMTEpR29vZ2xlIEluYy4gKEludGVsKQ",
+  dm_img_inter: '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}',
+};
+
+// B 站 CDN 镜像节点：2026-11 起部分节点（尤其海外 mirror：upos-sz-mirrorcosov /
+// upos-hz-mirrorakam）对整文件请求回 567/403，只有小 Range 才给 206。
+// 同一 path + query 换到下面这些主机通常就能正常 200/206（签名与 host 无关）。
+const CDN_MIRROR_HOSTS = ["upos-sz-mirrorcos.bilivideo.com", "upos-sz-mirrorali.bilivideo.com"];
+const CDN_BLOCKED_STATUS = new Set([403, 412, 509, 567, 502, 503]);
+
 let cachedCookie = "";
 let cookieFetchedAt = 0;
 const COOKIE_TTL_MS = 30 * 60 * 1000;
@@ -367,6 +383,33 @@ async function biliFetch(url, options = {}, session = null) {
   } catch (e) {
     throw e;
   }
+}
+
+// 风控退避重试：命中 -352/-412/-509 时刷新 bili_ticket 再试一次。
+// 只重试一次，频繁重试反而会加深惩罚；两次都失败就交给上层走 DURL 兜底。
+async function biliFetchJsonWithRetry(url, options = {}, session = null) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await biliFetch(url, options, session);
+      if (r.ok) {
+        const j = await r.json();
+        if (![-352, -412, -509].includes(j.code)) return j;
+        console.warn(`[风控] ${new URL(url).pathname} code=${j.code}，退避后重试`);
+      } else {
+        console.warn(`[风控] ${new URL(url).pathname} HTTP ${r.status}`);
+      }
+    } catch (e) {
+      console.warn(`[风控] ${new URL(url).pathname} 请求异常: ${e.message}`);
+    }
+    if (attempt === 0) {
+      await new Promise((res) => setTimeout(res, 900 + Math.floor(Math.random() * 700)));
+      try {
+        const t = await ensureBiliTicket(session, true);
+        if (t && session?.cookies) session.cookies.bili_ticket = t;
+      } catch (e) {}
+    }
+  }
+  return null;
 }
 
 let ensureCookiePromise = null;
@@ -996,6 +1039,75 @@ app.get("/api/search/anime", async (req, res) => {
 
 // 电影/影视搜索：search_type=media_ft。结果里 eps 可能为 null，
 // 但 url 通常是 bangumi/play/epXXXX，优先从 eps[0].id 或 url 里取 ep_id。
+// ----------------------------- 搜索联想 / 热门搜索 -----------------------------
+// 浏览器直连 s.search.bilibili.com 会被跨域 + Referer 风控挡掉，统一走服务端转发。
+const SUGGEST_HOST = "https://s.search.bilibili.com";
+const SEARCH_REFERER = { Referer: "https://search.bilibili.com/" };
+
+app.get("/api/search/suggest", async (req, res) => {
+  const term = String(req.query.term || "").trim().slice(0, 60);
+  if (!term) return res.json({ list: [] });
+  const session = getSession(req);
+  const out = new Set();
+  // 主接口：官网搜索框实际调用的 x/web-interface/suggest（带 wbi 签名）。
+  // 它的返回顺序就是官网那套「热度 / 登录态个性化」排序，这里原样转发，不自己重排。
+  try {
+    const signed = await signWbi({ term, highlight: "0", spmid: "333.1007", web_location: "333.1007" }, session);
+    const u = "https://api.bilibili.com/x/web-interface/suggest?" + new URLSearchParams(signed).toString();
+    const j = await (await biliFetch(u, { headers: { Referer: "https://www.bilibili.com/" } }, session)).json();
+    for (const t of (j?.data?.tag || [])) {
+      const v = String(t.value || t.name || "").trim();
+      if (v) out.add(v);
+    }
+  } catch (e) {
+    console.warn("[suggest] 官网接口失败:", e.message);
+  }
+  // 兜底：s.search.bilibili.com 的老联想接口
+  if (!out.size) {
+    try {
+      const u = new URL(`${SUGGEST_HOST}/main/suggest`);
+      u.searchParams.set("term", term);
+      u.searchParams.set("main_ver", "v1");
+      u.searchParams.set("highlight", term);
+      const j = await (await biliFetch(u.toString(), { headers: SEARCH_REFERER }, session)).json();
+      for (const t of (j?.result?.tag || [])) {
+        const v = String(t.value || t.name || "").trim();
+        if (v) out.add(v);
+      }
+    } catch (e) {}
+  }
+  res.json({ list: [...out].slice(0, 10) });
+});
+
+app.get("/api/search/hot", async (req, res) => {
+  const session = getSession(req);
+  const list = [];
+  try {
+    const u = new URL(`${SUGGEST_HOST}/main/hotword`);
+    u.searchParams.set("main_ver", "v1");
+    u.searchParams.set("search_type", "video");
+    const j = await (await biliFetch(u.toString(), { headers: SEARCH_REFERER }, session)).json();
+    for (const it of (j?.list || [])) {
+      const kw = String(it?.keyword || "").trim();
+      if (kw) list.push({ keyword: kw, show: String(it.show_name || kw) });
+    }
+  } catch (e) {
+    console.warn("[hot] 主接口失败:", e.message);
+  }
+  if (!list.length) {
+    try {
+      const u = new URL("https://api.bilibili.com/x/web-interface/search/square");
+      u.searchParams.set("limit", "12");
+      const j = await (await biliFetch(u.toString(), { headers: SEARCH_REFERER }, session)).json();
+      for (const it of (j?.data?.trending?.list || [])) {
+        const kw = String(it?.keyword || "").trim();
+        if (kw) list.push({ keyword: kw, show: String(it.show_name || kw) });
+      }
+    } catch (e) {}
+  }
+  res.json({ list: list.slice(0, 12) });
+});
+
 app.get("/api/search/movies", async (req, res) => {
   const keyword = String(req.query.keyword || "").trim();
   if (!keyword) return res.status(400).json({ error: "缺少 keyword" });
@@ -1414,8 +1526,34 @@ async function fetchPlayUrl({ aid, bvid, cid, qn, epId }, session = null, stream
     // platform=pc 才把 116(1080P60)、120(4K) 等放进 dash.video。
     u.searchParams.set("platform", playPlatform);
     u.searchParams.set("high_quality", "1");
+    for (const [k, v] of Object.entries(PLAYURL_DM_PARAMS)) u.searchParams.set(k, v);
     return u;
   };
+
+  // playurl 遇到 -352 / -412 / -509 时做一次退避重试：先刷 bili_ticket，再重新请求。
+  // 频繁重试会加深惩罚，所以只试一次；两次都失败交给上层走 DURL 兜底。
+  async function playurlJson(u, headers) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const r = await biliFetch(u.toString(), { headers }, session);
+        if (r.ok) {
+          const j = await r.json();
+          if (![-352, -412, -509].includes(j.code)) return j;
+          console.warn(`[playurl] 风控 code=${j.code}，准备重试`);
+        }
+      } catch (e) {
+        console.warn("[playurl] 请求异常:", e.message);
+      }
+      if (attempt === 0) {
+        await new Promise((res) => setTimeout(res, 900 + Math.floor(Math.random() * 700)));
+        try {
+          const t = await ensureBiliTicket(session, true);
+          if (t && session?.cookies) session.cookies.bili_ticket = t;
+        } catch (e) {}
+      }
+    }
+    return null;
+  }
 
   async function tryOne(pgc) {
     const base = buildBase(pgc);
@@ -1429,7 +1567,7 @@ async function fetchPlayUrl({ aid, bvid, cid, qn, epId }, session = null, stream
     if (streamMode !== "durl") {
       const dashUrl = new URL(base.toString());
       dashUrl.searchParams.set("fnval", pgc ? "4048" : "16");
-      const dashRes = await biliFetch(dashUrl.toString(), { headers }, session).then(r => r.json()).catch(() => null);
+      const dashRes = await playurlJson(dashUrl, headers);
       dashData = (dashRes && dashRes.code === 0) ? (dashRes.result || dashRes.data) : null;
 
       if (dashData?.dash?.video?.length) {
@@ -1460,7 +1598,7 @@ async function fetchPlayUrl({ aid, bvid, cid, qn, epId }, session = null, stream
     if (!dash && !fallbackUrl) {
       const durlUrl = new URL(base.toString());
       durlUrl.searchParams.set("fnval", "0");
-      const durlRes = await biliFetch(durlUrl.toString(), { headers }, session).then(r => r.json()).catch(() => null);
+      const durlRes = await playurlJson(durlUrl, headers);
       const durlData = (durlRes && durlRes.code === 0) ? (durlRes.result || durlRes.data) : null;
       if (durlData?.durl?.length) fallbackUrl = durlData.durl[0].url;
     }
@@ -2200,16 +2338,22 @@ app.get("/api/audio", async (req, res) => {
     base.searchParams.set("otype", "json");
     base.searchParams.set("platform", "html5");
     base.searchParams.set("high_quality", "1");
+    for (const [k, v] of Object.entries(PLAYURL_DM_PARAMS)) base.searchParams.set(k, v);
 
     // 用户设置"视频流格式 = durl"时跳过 DASH，直接走 DURL（与视频播放一致）
     const stream = String(req.query.stream || "").trim() === "durl" ? "durl" : "dash";
 
     if (stream !== "durl") {
-      // 先试 DASH，拿码率最高的音频轨
-      const dashUrl = new URL(base.toString());
-      dashUrl.searchParams.set("fnval", "16");
-      const dashRes = await biliFetch(dashUrl.toString(), {}, session).then((r) => r.json()).catch(() => null);
-      const dashData = dashRes && dashRes.code === 0 ? dashRes.data : null;
+      // 先试 DASH，拿码率最高的音频轨；html5 不下发 dash.audio 时再补一次 pc
+      let dashData = null;
+      for (const pf of ["html5", "pc"]) {
+        const dashUrl = new URL(base.toString());
+        dashUrl.searchParams.set("fnval", "16");
+        dashUrl.searchParams.set("platform", pf);
+        const dashRes = await biliFetchJsonWithRetry(dashUrl.toString(), {}, session);
+        const d = dashRes && dashRes.code === 0 ? dashRes.data : null;
+        if (d?.dash?.audio?.length) { dashData = d; break; }
+      }
 
       if (dashData?.dash?.audio?.length) {
         const bestAudio = [...dashData.dash.audio].sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0))[0];
@@ -2226,7 +2370,7 @@ app.get("/api/audio", async (req, res) => {
     const durlUrl = new URL(base.toString());
     durlUrl.searchParams.set("fnval", "0");
     durlUrl.searchParams.set("qn", "32");
-    const durlRes = await biliFetch(durlUrl.toString(), {}, session).then((r) => r.json()).catch(() => null);
+    const durlRes = await biliFetchJsonWithRetry(durlUrl.toString(), {}, session);
     const durlData = durlRes && durlRes.code === 0 ? durlRes.data : null;
 
     if (durlData?.durl?.length) {
@@ -2248,6 +2392,38 @@ app.get("/api/audio", async (req, res) => {
 // 音频直链走服务端代理：B 站直链有 Referer 防盗链限制，浏览器直接播放会被拒绝。
 // 白名单只放行 B 站 CDN 域名，防止被当作任意地址的转发代理（SSRF）。
 const AUDIO_PROXY_ALLOWED_HOST_RE = /^([a-z0-9-]+\.)*(bilivideo\.com|bilivideo\.cn|hdslb\.com|szbdyd\.com|mountaintoys\.cn)$/i;
+
+// 同一 path+query 换到镜像主机（B 站 CDN 的签名和 host 无关，只校验 Referer/UA）。
+function cdnFallbackUrls(rawUrl) {
+  const out = [];
+  let u;
+  try { u = new URL(rawUrl); } catch { return out; }
+  if (!/\.bilivideo\.(com|cn)$/i.test(u.hostname)) return out;
+  for (const host of CDN_MIRROR_HOSTS) {
+    if (u.hostname === host) continue;
+    const alt = new URL(u.toString());
+    alt.hostname = host;
+    out.push(alt.toString());
+  }
+  return out;
+}
+
+// 拉 CDN 时依次尝试原节点 → 镜像节点；567/403 一律当"这个节点封了"处理。
+async function fetchCdnWithFallback(rawUrl, upHeaders) {
+  let last = null;
+  for (const url of [rawUrl, ...cdnFallbackUrls(rawUrl)]) {
+    try {
+      const r = await fetch(url, { headers: upHeaders });
+      last = r;
+      if (!CDN_BLOCKED_STATUS.has(r.status)) return r;
+      console.warn(`[CDN] ${r.status} from ${new URL(url).host}，切换镜像节点重试`);
+      try { r.body?.cancel?.(); } catch {}
+    } catch (e) {
+      console.warn(`[CDN] ${new URL(url).host} 连接失败: ${e.message}`);
+    }
+  }
+  return last;
+}
 
 app.get("/api/audio/proxy", async (req, res) => {
   const src = String(req.query.src || "");
@@ -2271,7 +2447,7 @@ app.get("/api/audio/proxy", async (req, res) => {
     const range = req.headers.range;
     if (range) upHeaders["Range"] = range;
 
-    const upstream = await fetch(target.toString(), { headers: upHeaders });
+    const upstream = await fetchCdnWithFallback(target.toString(), upHeaders);
     if (!upstream.body) {
       return res.status(502).json({ error: "音频拉取失败" });
     }
@@ -2312,7 +2488,7 @@ app.get("/api/video/proxy", async (req, res) => {
       Referer: "https://www.bilibili.com/",
     };
     if (req.headers.range) upHeaders["Range"] = req.headers.range;
-    const upstream = await fetch(target.toString(), { headers: upHeaders });
+    const upstream = await fetchCdnWithFallback(target.toString(), upHeaders);
     if (!upstream.body) return res.status(502).json({ error: "视频拉取失败" });
     res.status(upstream.status);
     for (const h of ["content-type", "content-length", "content-range", "accept-ranges"]) {
